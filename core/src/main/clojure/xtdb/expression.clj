@@ -253,10 +253,47 @@
   {:return-type #xt/type :utf8
    :->call-code #(do `(resolve-utf8-buf (if ~@% "true" "false")))})
 
-(defmethod codegen-cast [:num :num] [{:keys [^VectorType target-type]}]
-  (let [target-col-type (types/vec-type->col-type target-type)]
+(def ^:private int-type->width {:i8 8, :i16 16, :i32 32, :i64 64})
+
+(def ^:private int-type->bounds
+  {:i8 [(long Byte/MIN_VALUE) (long Byte/MAX_VALUE)]
+   :i16 [(long Short/MIN_VALUE) (long Short/MAX_VALUE)]
+   :i32 [(long Integer/MIN_VALUE) (long Integer/MAX_VALUE)]
+   :i64 [Long/MIN_VALUE Long/MAX_VALUE]})
+
+(defn cast-out-of-range [v target-type]
+  (err/incorrect ::cast-out-of-range (format "value %s is out of range for %s" v target-type)))
+
+(defn long-in-range ^long [^long v ^long lo ^long hi target-type]
+  (if (or (< v lo) (> v hi))
+    (throw (cast-out-of-range v target-type))
+    v))
+
+(defn parse-long-for-cast ^long [^String s target-type]
+  (try
+    (Long/parseLong s)
+    (catch NumberFormatException e
+      (throw (if (re-matches #"[+-]?\d+" s)
+               (cast-out-of-range s target-type)
+               e)))))
+
+(defn- narrowing-int-cast? [source-head target-head]
+  (and (or (isa? types/col-type-hierarchy source-head :int)
+           (isa? types/col-type-hierarchy source-head :uint))
+       (contains? int-type->bounds target-head)
+       (not (when-let [source-width (int-type->width source-head)]
+              (<= (long source-width) (long (int-type->width target-head)))))))
+
+(defmethod codegen-cast [:num :num] [{:keys [^VectorType source-type, ^VectorType target-type]}]
+  (let [source-head (types/col-type-head (types/vec-type->col-type source-type))
+        target-col-type (types/vec-type->col-type target-type)
+        target-head (types/col-type-head target-col-type)
+        cast-sym (type->cast target-col-type)]
     {:return-type target-type
-     :->call-code #(do `(~(type->cast target-col-type) ~@%))}))
+     :->call-code (if (narrowing-int-cast? source-head target-head)
+                    (let [[lo hi] (int-type->bounds target-head)]
+                      #(do `(~cast-sym (long-in-range (long ~@%) ~lo ~hi ~(pr-str target-type)))))
+                    #(do `(~cast-sym ~@%)))}))
 
 (defn- precision->bit-width [^long p]
   (cond (<= p 32) (int 128)
@@ -1991,11 +2028,14 @@
     (set? v) (into #{} (map resolve-value) v)
     :else v))
 
-(doseq [[col-type parse-sym] [[:i8 `Byte/parseByte]
-                              [:i16 `Short/parseShort]
-                              [:i32 `Integer/parseInt]
-                              [:i64 `Long/parseLong]
-                              [:f32 `Float/parseFloat]
+(doseq [col-type [:i8 :i16 :i32 :i64]
+        :let [vec-type (st/->type col-type)
+              [lo hi] (int-type->bounds col-type)]]
+  (defmethod codegen-cast [:utf8 col-type] [_]
+    {:return-type vec-type
+     :->call-code #(do `(~(type->cast col-type) (long-in-range (parse-long-for-cast (buf->str ~@%) ~(pr-str vec-type)) ~lo ~hi ~(pr-str vec-type))))}))
+
+(doseq [[col-type parse-sym] [[:f32 `Float/parseFloat]
                               [:f64 `Double/parseDouble]]
         :let [vec-type (st/->type col-type)]]
   (defmethod codegen-cast [:utf8 col-type] [_]

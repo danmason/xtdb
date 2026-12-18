@@ -1021,6 +1021,22 @@
   (t/is (= [{:s "{\"a\" #xt/interval \"P2Y\"}"}]
            (xt/q tu/*node* "SELECT CAST({a: INTERVAL '2' YEAR} AS VARCHAR) AS s"))))
 
+(t/deftest test-failing-cast-names-value-and-target-type-6679
+  (xt/execute-tx tu/*node* [[:put-docs :docs {:xt/id 1, :n 5000000000, :s "5000000000"}]])
+
+  (t/are [sql msg] (anomalous? [:incorrect :xtdb.expression/cast-out-of-range msg] (xt/q tu/*node* sql))
+    "SELECT CAST(5000000000 AS INT) AS x" "value 5000000000 is out of range for #xt/type :i32"
+    "SELECT CAST(n AS INT) AS x FROM docs" "value 5000000000 is out of range for #xt/type :i32"
+    "SELECT n::int AS x FROM docs" "value 5000000000 is out of range for #xt/type :i32"
+    "SELECT CAST(n + 1 AS INT) AS x FROM docs" "value 5000000001 is out of range for #xt/type :i32"
+    "SELECT CAST(n AS SMALLINT) AS x FROM docs" "value 5000000000 is out of range for #xt/type :i16"
+    "SELECT CAST(s AS INT) AS x FROM docs" "value 5000000000 is out of range for #xt/type :i32"
+    "SELECT CAST('99999999999999999999' AS BIGINT) AS x" "value 99999999999999999999 is out of range for #xt/type :i64")
+
+  (t/is (= [{:x 2147483647, :y -32768}]
+           (xt/q tu/*node* "SELECT CAST(2147483647 AS INT) AS x, CAST('-32768' AS SMALLINT) AS y"))
+        "values on the boundary still cast"))
+
 (t/deftest test-interval-past-interval-range-raises-overflow-error
   (t/are [sql] (thrown-with-msg? RuntimeException #"data exception - overflow error" (xt/q tu/*node* sql))
     "SELECT INTERVAL '3000000' HOUR AS i"
